@@ -189,7 +189,7 @@ jobs:
           make PLATFORM=switch
           mkdir -p chinese-release
           cp dist/chiral-ftp/chiral-ftp.nro chinese-release/chiral-ftp-zh.nro
-          curl --fail --location --retry 3 -o chinese-release/Noto-OFL.txt 'https://raw.githubusercontent.com/notofonts/noto-cjk/Sans2.004/Sans/LICENSE'
+          curl --fail --location --retry 3 -o chinese-release/Noto-OFL.txt 'https://raw.githubusercontent.com/notofonts/noto-cjk/Sans2.004/LICENSE'
           cp LICENSE chinese-release/Chiral-FTP-LICENSE.txt
           cp prepare_zh.py zh-CN-overrides.json chinese-release/
           cd chinese-release
