@@ -1,0 +1,316 @@
+name: Build Chinese Switch OLED V2 (filename diagnostic)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  switch-zh:
+    runs-on: ubuntu-24.04
+    env:
+      DEVKITPRO: /opt/devkitpro
+      DEVKITA64: /opt/devkitpro/devkitA64
+    container: devkitpro/devkita64:latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Herbrax/Chiral-FTP
+          ref: v1.3
+          submodules: recursive
+          persist-credentials: false
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y git curl make gcc python3
+          group=switch-dev
+          pkgs='switch-libssh2 switch-mbedtls switch-zlib dkp-toolchain-vars switch-ntfs-3g switch-lwext4 switch-curl'
+          if ! (dkp-pacman -Qg $group >/dev/null 2>&1 && dkp-pacman -Q $pkgs >/dev/null 2>&1); then
+            for i in 1 2 3; do
+              dkp-pacman -Sy --noconfirm --needed $group $pkgs && break
+              sleep 30
+            done
+          fi
+          dkp-pacman -Q $pkgs
+          dkp-pacman -Qg $group >/dev/null
+      - name: Prepare Chinese localization
+        shell: bash
+        run: |
+          curl --fail --location --retry 3 -o /tmp/NotoSansCJKsc-Regular.otf 'https://raw.githubusercontent.com/notofonts/noto-cjk/Sans2.004/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf'
+          cat > prepare_zh.py <<'CHIRAL_PATCH_PY'
+          #!/usr/bin/env python3
+          """Prepare an experimental Chinese build of Chiral-FTP 1.3 from upstream source.
+          Run in upstream repository root, with this script and override JSON present.
+          The font is supplied by the builder; no font is distributed with this patch.
+          """
+          import argparse, json, re, pathlib, shutil, sys
+
+          MARK = '/* CHIRAL_ZH_PATCH */'
+          FONT_CODE = '''/* CHIRAL_ZH_PATCH */
+          #include "chiral_zh_font.inc"
+          '''
+          FONT_FUNCTION = '''int
+          system_script_fonts(system_font_t *out, int max, const char *current_lang) {
+            (void)current_lang;
+            if(max < 1 || !out) return 0;
+            out[0].data = chiral_zh_font;
+            out[0].size = sizeof(chiral_zh_font);
+            return 1;
+          }'''
+          PLACEHOLDER = re.compile(r'\{\d\}|%[-+ #0]*\d*(?:\.\d+)?(?:ll|l|z|h)?[diouxXfFeEgGcsp%]')
+          def tokens(s):
+              p = PLACEHOLDER.findall(s)
+              return sorted(x for x in p if x.startswith('{')), [x for x in p if x.startswith('%')]
+
+          def patch_system(text):
+              if MARK in text:
+                  return text
+              original = 'static const char *const codes[] = {"en", "es", "fr", "it", "ru"};'
+              if text.count(original) != 1 or '#include "system.h"' not in text:
+                  raise ValueError('Unexpected Switch system.c; expected 1.3 language whitelist. No change made.')
+              text = text.replace(original, 'static const char *const codes[] = {"en", "es", "fr", "it", "ru", "zh"};')
+              text = text.replace('#include "system.h"', '#include "system.h"\n' + FONT_CODE, 1)
+              # For this experimental Chinese edition, Automatic selects Chinese.
+              pattern = r'const char \*\s*system_language\(void\)\s*\{.*?\n\}'
+              text, n = re.subn(pattern, 'const char *\nsystem_language(void) {\n  return "zh";\n}', text, count=1, flags=re.S)
+              if n != 1: raise ValueError('system_language not found')
+              pattern = r'int\s+system_script_fonts\(system_font_t \*out, int max, const char \*current_lang\)\s*\{.*?\n\}'
+              text, n = re.subn(pattern, FONT_FUNCTION, text, count=1, flags=re.S)
+              if n != 1: raise ValueError('system_script_fonts not found')
+              return text
+
+          def update_catalog(doc, overrides):
+              rows = doc['strings']
+              doc['languages']['zh'] = '简体中文'
+              found, count = set(), 0
+              for row in rows:
+                  en = row['en']
+                  zh = row.get('zh')
+                  if not isinstance(zh, str) or not zh:
+                      raise ValueError('Missing upstream Chinese entry: ' + en)
+                  if en in overrides:
+                      found.add(en)
+                      value = overrides[en]
+                  else:
+                      value = zh.replace(' 主机 ', '主机').replace(' 主机', '主机').replace('主机 ', '主机')
+                  if tokens(en) != tokens(value):
+                      raise ValueError('Placeholder mismatch: ' + en)
+                  count += value != zh
+                  row['zh'] = value
+              return count, sorted(set(overrides)-found)
+
+          def main():
+              p = argparse.ArgumentParser(description=__doc__)
+              p.add_argument('--source', type=pathlib.Path, default=pathlib.Path('.'))
+              p.add_argument('--font', required=True, type=pathlib.Path, help='Local Simplified Chinese TTF/OTF font, e.g. NotoSansCJKsc-Regular.otf')
+              args = p.parse_args()
+              root = args.source
+              system = root/'platform/switch/system.c'
+              catalog = root/'i18n/translations.json'
+              override = pathlib.Path(__file__).with_name('zh-CN-overrides.json')
+              font = args.font.read_bytes()
+              if not 1024 <= len(font) <= 32*1024*1024 or font[:4] not in (b'OTTO', b'\x00\x01\x00\x00'):
+                  raise ValueError('Not a supported single-face TTF/OTF file (or too large)')
+              new_system = patch_system(system.read_text(encoding='utf-8'))
+              doc = json.loads(catalog.read_text(encoding='utf-8'))
+              changed, unused = update_catalog(doc, json.loads(override.read_text(encoding='utf-8')))
+              for f in (system, catalog):
+                  backup = f.with_name(f.name + '.zh-original')
+                  if not backup.exists(): shutil.copy2(f, backup)
+              inc = system.with_name('chiral_zh_font.inc')
+              with inc.open('w', encoding='ascii') as out:
+                  out.write('static const unsigned char chiral_zh_font[] = {\n')
+                  for i in range(0, len(font), 32):
+                      out.write(','.join(map(str, font[i:i+32])) + ',\n')
+                  out.write('};\n')
+              system.write_text(new_system, encoding='utf-8')
+              catalog.write_text(json.dumps(doc, ensure_ascii=False, indent=1)+'\n', encoding='utf-8')
+              print(f'Chinese entries: {len(doc["strings"])}; revised: {changed}; unmatched optional overrides: {len(unused)}')
+              if unused: print('Not present in this version:', ', '.join(unused))
+              print('Source ready. Next: make PLATFORM=switch (use a clean build).')
+
+          if __name__ == '__main__':
+              main()
+          CHIRAL_PATCH_PY
+          cat > zh-CN-overrides.json <<'CHIRAL_PATCH_JSON'
+          {
+            "File manager": "文件管理器",
+            "Copy to the other side": "复制到另一窗口",
+            "Copy {0} to the other side": "将 {0} 项复制到另一窗口",
+            "Move to the other side": "移动到另一窗口",
+            "Move {0} to the other side": "将 {0} 项移动到另一窗口",
+            "Both sides show the same folder; open another one on the other side": "两个窗口当前是同一文件夹，请在另一窗口打开目标文件夹",
+            "Copy and move files on the console: the SD card, the homebrew folder, anywhere.": "在主机的 SD 卡、Homebrew 文件夹等位置复制或移动文件。",
+            "  File manager: copy, move and delete files anywhere on the SD card.": "  文件管理器：复制、移动及删除 SD 卡中的文件。",
+            "  FTP server: other devices connect to the console with any FTP app.": "  FTP 服务器：其他设备可使用任意 FTP 客户端连接本机。",
+            "  Web app: manage the console's files from a browser, upload and download.": "  网页管理：通过浏览器管理本机文件，支持上传和下载。",
+            "Automatic follows the console's system language.": "自动：跟随主机系统语言。",
+            "Applet mode: {0} (type {1}). Hold R on a game in hbmenu for the full console.": "相册模式：{0}（类型 {1}）。如需完整内存，请按住 R 启动游戏以进入 hbmenu。",
+            "Settings": "设置",
+            "Language": "语言",
+            "Quick connect": "快速连接",
+            "FTP server": "FTP 服务器",
+            "FTP / SFTP client": "FTP / SFTP 客户端",
+            "Web app": "网页管理",
+            "SD card": "SD 卡",
+            "Homebrew": "自制软件",
+            "USB drive": "USB 存储设备",
+            "Select drive": "选择存储设备",
+            "New folder": "新建文件夹",
+            "Rename": "重命名",
+            "Delete": "删除",
+            "Copy": "复制",
+            "Move": "移动",
+            "Upload": "上传",
+            "Download": "下载",
+            "Mark": "标记",
+            "Unmark": "取消标记",
+            "Select all": "全选",
+            "Refresh": "刷新",
+            "Cancel": "取消",
+            "Cancel all": "全部取消",
+            "Always overwrite": "始终覆盖",
+            "Overwrite": "覆盖",
+            "Skip": "跳过",
+            "Back": "返回",
+            "Back to start screen": "返回主界面",
+            "Message log": "消息日志",
+            "Failed": "失败",
+            "Actions": "操作",
+            "Activity": "活动记录",
+            "Anonymous login": "匿名登录",
+            "Exit chiral-ftp": "退出 Chiral-FTP",
+            "Sort: {0}": "排序：{0}"
+          }
+          CHIRAL_PATCH_JSON
+          python3 prepare_zh.py --font /tmp/NotoSansCJKsc-Regular.otf
+      - name: Apply V2 filename compatibility patch
+        shell: bash
+        run: |
+          cat > prepare_v2.py <<'CHIRAL_V2_PY'
+          from pathlib import Path
+          import json
+          
+          def edit(path, changes):
+              p=Path(path); s=p.read_text()
+              for a,b in changes:
+                  if s.count(a)!=1: raise RuntimeError(f'{path}: expected one match: {a[:90]!r}, found {s.count(a)}')
+                  s=s.replace(a,b,1)
+              p.write_text(s)
+          
+          edit('engine/fsjobs.c', [
+          ('#include <pthread.h>', '#include <pthread.h>\n#include <stdint.h>'),
+          ('  int move;\n  unsigned long batch;', '  int move;\n  int compatible_name;\n  unsigned long batch;'),
+          ('static long long g_rate_bytes;', 'static long long g_rate_bytes;\n/* Only the single file-job worker reads and writes this. */\nstatic const char *g_stage;'),
+          ('  if(!(buf = malloc(COPY_BUFSIZE))) return -1;\n  if((in = open(src, O_RDONLY)) < 0) {\n    free(buf);\n    return -1;\n  }\n  if((out = localfs_open_write', '  g_stage = tr("Allocate copy buffer");\n  if(!(buf = malloc(COPY_BUFSIZE))) return -1;\n  g_stage = tr("Open source file");\n  if((in = open(src, O_RDONLY)) < 0) {\n    err = errno;\n    free(buf);\n    errno = err;\n    return -1;\n  }\n  g_stage = tr("Create destination file");\n  if((out = localfs_open_write'),
+          ('  for(;;) {\n    ssize_t n = read(in, buf, COPY_BUFSIZE);', '  for(;;) {\n    g_stage = tr("Read source file");\n    ssize_t n = read(in, buf, COPY_BUFSIZE);'),
+          ('    for(ssize_t done = 0; done < n;) {', '    g_stage = tr("Write destination file");\n    for(ssize_t done = 0; done < n;) {'),
+          ('  if(close(out) && !err) err = errno;', '  if(close(out) && !err) {\n    g_stage = tr("Close destination file");\n    err = errno;\n  }'),
+          ('  if(stat(src, &st)) return -1;\n  if(!S_ISDIR(st.st_mode)) return copy_file(src, dst, &st);\n  if(localfs_mkdir(dst)', '  g_stage = tr("Read source metadata");\n  if(stat(src, &st)) return -1;\n  if(!S_ISDIR(st.st_mode)) return copy_file(src, dst, &st);\n  g_stage = tr("Create destination folder");\n  if(localfs_mkdir(dst)'),
+          ('  if(stat(src, &ss)) return -1;', '  g_stage = tr("Read source metadata");\n  if(stat(src, &ss)) return -1;'),
+          ('static int\nrun(const job_t *j) {', '''/* Explicit copy-only compatibility option. The original source path is used
+             unchanged. Do not rename it, delete it, or overwrite a destination file.
+             Only regular files are supported; directories retain the ordinary copy path. */
+          static int ascii_alnum(unsigned char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+          }
+          static int
+          copy_compatible(const job_t *j) {
+            struct stat st;
+            g_stage = tr("Read source metadata");
+            if(lstat(j->src, &st)) return -1;
+            if(!S_ISREG(st.st_mode)) { errno = EINVAL; return -1; }
+            const char *base = path_basename(j->src);
+            const char *dot = strrchr(base, '.');
+            const char *ext = "";
+            if(dot && dot != base && strlen(dot) >= 2 && strlen(dot) <= 12) {
+              const unsigned char *p = (const unsigned char *)dot + 1;
+              while(*p && ascii_alnum(*p)) ++p;
+              if(!*p) ext = dot;
+            }
+            uint32_t hash = UINT32_C(2166136261);
+            for(const unsigned char *p = (const unsigned char *)base; *p; ++p) {
+              hash ^= *p;
+              hash *= UINT32_C(16777619);
+            }
+            char name[64], dst[1024];
+            for(int n = 0; n < 1000; ++n) {
+              if(g_cancel) { errno = ECANCELED; return -1; }
+              if(n) snprintf(name, sizeof(name), "video_%08lx_%d%s", (unsigned long)hash, n, ext);
+              else snprintf(name, sizeof(name), "video_%08lx%s", (unsigned long)hash, ext);
+              g_stage = tr("Create destination file");
+              if(strlen(j->dst_dir) + strlen(name) + 2 > sizeof(dst)) { errno = ENAMETOOLONG; return -1; }
+              path_join(dst, sizeof(dst), j->dst_dir, name);
+              /* copy_file opens with O_EXCL. Retry only an actual name collision,
+                 never a source read error or a failed write. */
+              if(!copy_file(j->src, dst, &st)) { set_current(dst); return 0; }
+              if(errno != EEXIST || strcmp(g_stage, tr("Create destination file"))) return -1;
+            }
+            errno = EEXIST;
+            return -1;
+          }
+          
+          static int
+          run(const job_t *j) {
+            if(j->compatible_name) return copy_compatible(j);'''),
+          ('    errno = 0;\n    int failed = run(&j);', '    g_stage = NULL;\n    errno = 0;\n    int failed = run(&j);'),
+          ('    g_stats.finished++;\n    if(failed) {', '    g_stats.finished++;\n    g_stats.error[0] = 0;\n    if(failed) {'),
+          ('      snprintf(g_stats.error, sizeof(g_stats.error), j.move ? tr("Moving %s: %s") : tr("Copying %s: %s"),', '      if(g_stage && err != ECANCELED)\n        snprintf(g_stats.error, sizeof(g_stats.error), "%s: %s (%d)", g_stage, strerror(err ? err : EIO), err ? err : EIO);\n      else snprintf(g_stats.error, sizeof(g_stats.error), j.move ? tr("Moving %s: %s") : tr("Copying %s: %s"),'),
+          ('int\nfsjob_add(unsigned long batch, int move, const char *src, const char *dst_dir) {', 'static int\nfsjob_add_mode(unsigned long batch, int move, const char *src, const char *dst_dir, int compatible_name) {'),
+          ('  j->move = move;\n  j->batch = batch;', '  j->move = move;\n  j->compatible_name = compatible_name;\n  j->batch = batch;'),
+          ('void\nfsjob_cancel_all(void) {', 'int\nfsjob_add(unsigned long batch, int move, const char *src, const char *dst_dir) {\n  return fsjob_add_mode(batch, move, src, dst_dir, 0);\n}\n\nint\nfsjob_add_compatible(unsigned long batch, const char *src, const char *dst_dir) {\n  return fsjob_add_mode(batch, 0, src, dst_dir, 1);\n}\n\nvoid\nfsjob_cancel_all(void) {'),
+          ])
+          edit('engine/fsjobs.h', [('void fsjob_cancel_all(void);','int fsjob_add_compatible(unsigned long batch, const char *src, const char *dst_dir);\nvoid fsjob_cancel_all(void);')])
+          edit('app/ui.cpp', [
+          ('void fm_copy(Pane &from, bool move);', 'void fm_copy(Pane &from, bool move, bool compatible_name = false);'),
+          ('void fm_copy(Pane &from, bool move) {','void fm_copy(Pane &from, bool move, bool compatible_name) {'),
+          ('  for(auto &e : items) {\n    if(!fsjob_add(batch, move, join(from.path, e.name).c_str(), to.path.c_str())) added++;\n  }', '''  if(compatible_name) {
+              for(const auto &e : items) {
+                if(e.dir || e.link || e.drive) {
+                  show_toast(tr("Compatible name copy supports files only"), true);
+                  return;
+                }
+              }
+            }
+            for(auto &e : items) {
+              int rc = compatible_name ? fsjob_add_compatible(batch, join(from.path, e.name).c_str(), to.path.c_str())
+                                       : fsjob_add(batch, move, join(from.path, e.name).c_str(), to.path.c_str());
+              if(!rc) added++;
+            }'''),
+          ('    m->items.push_back({tr("Copy to the other side"), [pp] { fm_copy(*pp, false); }});','    m->items.push_back({tr("Copy to the other side"), [pp] { fm_copy(*pp, false); }});\n    m->items.push_back({tr("Copy with compatible ASCII name"), [pp] { fm_copy(*pp, false, true); }});'),
+          ('  m->items.push_back({tr("Copy to the other side"), [pp] { fm_copy(*pp, false); }, on_item});','  m->items.push_back({tr("Copy to the other side"), [pp] { fm_copy(*pp, false); }, on_item});\n  m->items.push_back({tr("Copy with compatible ASCII name"), [pp] { fm_copy(*pp, false, true); }, on_item});'),
+          ])
+          edit('platform/switch/platform.mk', [('APP_TITLE   := Chiral-FTP', 'APP_TITLE   := Chiral-FTP ZH V2')])
+          # Prevent the experimental binary from being replaced by the upstream updater.
+          edit('platform/switch/platform_config.h', [('#define CHIRAL_HAS_UPDATER 1', '#define CHIRAL_HAS_UPDATER 0')])
+          translations = {
+           'Allocate copy buffer':'分配复制缓冲区失败', 'Open source file':'打开源文件失败',
+           'Create destination file':'创建目标文件失败', 'Read source file':'读取源文件失败',
+           'Write destination file':'写入目标文件失败', 'Close destination file':'关闭目标文件失败',
+           'Read source metadata':'读取源文件信息失败', 'Create destination folder':'创建目标文件夹失败',
+           'Copy with compatible ASCII name':'复制并使用英文兼容文件名',
+           'Compatible name copy supports files only':'兼容文件名复制仅支持普通文件',
+          }
+          p=Path('i18n/translations.json'); d=json.loads(p.read_text()); existing={r['en'] for r in d['strings']}
+          for en,zh in translations.items():
+              if en in existing: raise RuntimeError('Unexpected existing translation: '+en)
+              d['strings'].append({lang:zh if lang=='zh' else en for lang in d['languages']})
+          p.write_text(json.dumps(d,ensure_ascii=False,indent=1)+'\n')
+          print('V2 applied: original names unchanged; explicit ASCII copy and stage-specific error messages.')
+          CHIRAL_V2_PY
+          python3 prepare_v2.py
+      - name: Build Switch 1 NRO
+        shell: bash
+        run: |
+          make PLATFORM=switch
+          mkdir -p chinese-release
+          cp dist/chiral-ftp/chiral-ftp.nro chinese-release/chiral-ftp-zh-v2.nro
+          curl --fail --location --retry 3 -o chinese-release/Noto-OFL.txt 'https://raw.githubusercontent.com/notofonts/noto-cjk/Sans2.004/LICENSE'
+          cp LICENSE chinese-release/Chiral-FTP-LICENSE.txt
+          cp prepare_zh.py prepare_v2.py zh-CN-overrides.json chinese-release/
+          cd chinese-release
+          sha256sum chiral-ftp-zh-v2.nro > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chiral-ftp-zh-switch-v2
+          path: chinese-release/
+          if-no-files-found: error
