@@ -1,0 +1,57 @@
+name: Build exFAT checker (read only)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    steps:
+      - name: Build read-only checker
+        shell: bash
+        run: |
+          set -eu
+          export DEVKITPRO=/opt/devkitpro
+          export DEVKITA64="$DEVKITPRO/devkitA64"
+          export PATH="$DEVKITA64/bin:$DEVKITPRO/tools/bin:$PATH"
+          work=$(mktemp -d)
+          git clone --depth 1 https://github.com/switchbrew/switch-examples.git "$work/examples"
+          mkdir -p "$work/exfat-check/source"
+          cp "$work/examples/templates/application/Makefile" "$work/exfat-check/Makefile"
+          cd "$work/exfat-check"
+          cat > source/main.c <<'C'
+          #include <switch.h>
+          #include <stdio.h>
+          int main(void) {
+              consoleInit(NULL);
+              padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+              PadState pad;
+              padInitializeDefault(&pad);
+              bool supported = false;
+              Result rc = fsIsExFatSupported(&supported);
+              printf("exFAT firmware driver check\n\n");
+              if (R_FAILED(rc)) {
+                  printf("exFAT support: UNKNOWN\nResult: 0x%08X\n", (unsigned int)rc);
+              } else {
+                  printf("exFAT support: %s\n", supported ? "YES" : "NO");
+              }
+              printf("\nRead-only check. No settings changed.\n\nPress + or B to exit.\n");
+              while (appletMainLoop()) {
+                  padUpdate(&pad);
+                  if (padGetButtonsDown(&pad) & (HidNpadButton_Plus | HidNpadButton_B)) break;
+                  consoleUpdate(NULL);
+              }
+              consoleExit(NULL);
+              return 0;
+          }
+          C
+          make -j2 APP_TITLE='exFAT Checker' APP_AUTHOR='Homebrew diagnostic' APP_VERSION=1.0
+          mkdir -p "$GITHUB_WORKSPACE/exfat-output"
+          cp exfat-check.nro "$GITHUB_WORKSPACE/exfat-output/"
+      - name: Upload checker
+        uses: actions/upload-artifact@v4
+        with:
+          name: exfat-check
+          path: exfat-output/exfat-check.nro
+          if-no-files-found: error
